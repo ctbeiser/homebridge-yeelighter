@@ -17,12 +17,15 @@ export class ColorLightService extends LightService implements ConcreteLightServ
   }
 
   private async installHandlers() {
+    const allowCtForColor =
+      this.platform.config.ctforcolor !== false && this.platform.config.ctforcolor !== "false";
     this.handleCharacteristic(
       this.platform.Characteristic.On,
       async () => this.getAttribute("power"),
-      (value) => {
+      async (value) => {
         this.cancelAllDebounces();
-        return this.sendCommand("set_power", [value ? "on" : "off", "smooth", 500, 0]);
+        await this.sendCommand("set_power", [value ? "on" : "off", "smooth", 500, 0]);
+        this.setAttributes({ power: value });
       }
     );
     this.handleCharacteristic(
@@ -32,20 +35,22 @@ export class ColorLightService extends LightService implements ConcreteLightServ
         this.log(`set brightness to ${value}`);
         if (value > 0) {
           await this.sendAnimatedCommand("set_bright", value);
+          this.setAttributes({ power: true, bright: value });
         } else {
           this.cancelAllDebounces();
           await this.sendSuddenCommand("set_power", "off");
+          this.setAttributes({ power: false });
           this.log(`set brightness to 0, power off`);
         }
         this.saveDefaultIfNeeded();
       }
     );
-    if (this.platform.config.ctforcolor) {
+    if (allowCtForColor) {
       const characteristic = this.handleCharacteristic(
         this.platform.Characteristic.ColorTemperature,
         async () => {
           const attributes = await this.attributes();
-          this.debug(`getCT: ${JSON.stringify(attributes)} -> ${convertColorTemperature(attributes.ct)}`);
+          this.debug("getCT", { ct: attributes.ct });
           return convertColorTemperature(attributes.ct);
         },
         async (value) => {
@@ -68,7 +73,7 @@ export class ColorLightService extends LightService implements ConcreteLightServ
       this.platform.Characteristic.Hue,
       async () => {
         const attributes = await this.attributes();
-        this.log(`getHue: ${JSON.stringify(attributes)}`);
+        this.debug("getHue", { hue: attributes.hue });
         return attributes.hue;
       },
       async (value) => {
@@ -80,7 +85,7 @@ export class ColorLightService extends LightService implements ConcreteLightServ
       this.platform.Characteristic.Saturation,
       async () => {
         const attributes = await this.attributes();
-        this.debug(`getSat: ${JSON.stringify(attributes)}`);
+        this.debug("getSat", { sat: attributes.sat });
         return attributes.sat;
       },
       async (value) => {
@@ -91,7 +96,7 @@ export class ColorLightService extends LightService implements ConcreteLightServ
   }
 
   public onAttributesUpdated = (newAttributes: Attributes) => {
-    this.debug(`color light updated ${JSON.stringify(newAttributes)}`);
+    this.debug("color light updated", newAttributes);
     this.powerMode = powerModeFromColorModeAndActiveMode(newAttributes.color_mode, newAttributes.active_mode);
     if (this.powerMode === POWERMODE_HSV) {
       this.updateCharacteristic(this.platform.Characteristic.Saturation, newAttributes.sat);

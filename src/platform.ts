@@ -24,7 +24,7 @@ interface ManualOverride {
   backgroundLight: boolean;
   nightLight: boolean;
   separateAmbient?: boolean;
-  support: string;
+  support?: string;
 }
 
 /**
@@ -99,13 +99,18 @@ export class YeelighterPlatform implements DynamicPlatformPlugin {
       const trackedAttributes = TRACKED_ATTRIBUTES; // .filter(attribute => supportedAttributes.includes(attribute));
 
       const override: OverrideLightConfiguration[] = (this.config.override as OverrideLightConfiguration[]) || [];
-      const overrideConfig: OverrideLightConfiguration | undefined = override.find(
-        (item) => item.id === detectedInfo.id
-      );
+      const manual: OverrideLightConfiguration[] = (this.config.manual as OverrideLightConfiguration[]) || [];
+      const manualConfig = manual.find((item) => item.id === detectedInfo.id);
+      const explicitOverrideConfig = override.find((item) => item.id === detectedInfo.id);
+      const overrideConfig =
+        manualConfig || explicitOverrideConfig
+          ? ({ id: detectedInfo.id, ...manualConfig, ...explicitOverrideConfig } as OverrideLightConfiguration)
+          : undefined;
+      const support = detectedInfo.support || "";
       const separateAmbient =
         ((this.config?.split && overrideConfig?.separateAmbient !== false) ||
           overrideConfig?.separateAmbient === true) &&
-        (detectedInfo.support.includes("bg_set_power") || !!overrideConfig?.backgroundLight);
+        (support.includes("bg_set_power") || !!overrideConfig?.backgroundLight);
 
       const newDeviceInfo: DeviceInfo = {
         ...detectedInfo,
@@ -256,8 +261,8 @@ export class YeelighterPlatform implements DynamicPlatformPlugin {
       deviceInfo.host = parsedUrl.hostname || "";
       deviceInfo.port = Number(parsedUrl.port || "55443");
       deviceInfo.id = manualAccessory.id;
-      deviceInfo.model = manualAccessory.model;
-      deviceInfo.support = manualAccessory.support;
+      deviceInfo.model = manualAccessory.model || "unknown";
+      deviceInfo.support = manualAccessory.support || "";
       this.onDeviceDiscovery(deviceInfo);
     }
   }

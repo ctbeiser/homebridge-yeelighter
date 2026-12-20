@@ -159,6 +159,7 @@ export class LightService {
   protected light: YeeAccessory;
   protected name: string;
   private debounceTimers: Record<string, NodeJS.Timeout> = {};
+  private activeCharacteristicGets = 0;
 
   constructor(
     parameters: LightServiceParameters,
@@ -202,7 +203,9 @@ export class LightService {
     }
 
     // name handling
-    this.service.getCharacteristic(this.platform.Characteristic.ConfiguredName).on("set", (value, callback) => {
+    const configuredName = this.service.getCharacteristic(this.platform.Characteristic.ConfiguredName);
+    configuredName.removeAllListeners("set");
+    configuredName.on("set", (value, callback) => {
       this.log("setConfiguredName", value);
       const name = value.toString();
       this.service.displayName = name;
@@ -263,11 +266,7 @@ export class LightService {
   };
 
   protected get config(): OverrideLightConfiguration {
-    const override = (this.platform.config.override || []) as OverrideLightConfiguration[];
-    const { info } = this.device;
-    const overrideConfig: OverrideLightConfiguration | undefined = override.find((item) => item.id === info.id);
-
-    return overrideConfig || { id: info.id };
+    return this.light.overrideConfig || { id: this.device.info.id };
   }
 
   get specs(): Specs {
@@ -275,6 +274,9 @@ export class LightService {
   }
 
   public async attributes() {
+    if (this.activeCharacteristicGets > 0) {
+      return this.light.getAttributesFast();
+    }
     return this.light.getAttributes();
   }
 
@@ -288,26 +290,80 @@ export class LightService {
     this.light.setAttributes(attributes);
   }
 
-  protected handleCharacteristic(uuid: any, getter: () => Promise<any>, setter: (value: any) => void): Characteristic {
+  protected handleCharacteristic(
+    uuid: any,
+    getter: () => Promise<any>,
+    setter: (value: any) => void | Promise<void>
+  ): Characteristic {
     const characteristic = this.service.getCharacteristic(uuid);
     if (!characteristic) {
       throw new Error("Could not get Characteristic");
     }
+    // Rebinding can happen when accessories/services are reconstructed from cache.
+    // Ensure we don't stack duplicate listeners for the same characteristic.
+    characteristic.removeAllListeners("get");
+    characteristic.removeAllListeners("set");
+    let setLoopRunning = false;
+    let queuedSetValue: unknown;
+    let hasQueuedSetValue = false;
     characteristic.on("get", async (callback) => {
-      if (this.light.connected) {
-        callback(undefined, await getter());
-      } else {
-        callback(new Error("light disconnected"));
+      try {
+        if (this.light.connected) {
+          this.activeCharacteristicGets += 1;
+          try {
+            callback(undefined, await getter());
+          } finally {
+            this.activeCharacteristicGets -= 1;
+          }
+        } else {
+          callback(new Error("light disconnected"));
+        }
+      } catch (error) {
+        this.warn("Characteristic get failed", uuid, error);
+        callback(error instanceof Error ? error : new Error("failed to get characteristic"));
       }
     });
-    characteristic.on("set", async (value, callback) => {
-      if (this.light.connected && isValidValue(value)) {
-        await setter(value);
-        callback();
-      } else {
-        this.log(`failed to set to value`, value, this.light.connected);
-        callback(new Error("light disconnected or invalid value"));
+    characteristic.on("set", (value, callback) => {
+      if (!isValidValue(value)) {
+        callback(new Error("invalid value"));
+        return;
       }
+      if (!this.light.connected) {
+        // HomeKit may write initial state before the socket is connected.
+        // Acknowledge to avoid long "Updating" spinners during startup.
+        this.debug("Ignoring set while disconnected", uuid, value);
+        callback();
+        return;
+      }
+
+      // Acknowledge immediately so HomeKit doesn't serialize a backlog of stale
+      // slider writes behind command pacing / network delays.
+      this.light.markWriteIntent();
+      callback();
+
+      // Collapse bursts to latest value per characteristic while a setter is in
+      // flight. This avoids replaying stale slider positions.
+      queuedSetValue = value;
+      hasQueuedSetValue = true;
+      if (setLoopRunning) {
+        return;
+      }
+
+      setLoopRunning = true;
+
+      void (async () => {
+        while (hasQueuedSetValue) {
+          const nextValue = queuedSetValue;
+          hasQueuedSetValue = false;
+          try {
+            await setter(nextValue);
+          } catch (error) {
+            // Do not throw after callback() was already sent.
+            this.warn("Characteristic set failed", uuid, nextValue, error);
+          }
+        }
+        setLoopRunning = false;
+      })();
     });
     return characteristic;
   }
@@ -315,7 +371,8 @@ export class LightService {
   protected async updateCharacteristic(uuid: any, value: boolean | number | string) {
     const characteristic = this.service.getCharacteristic(uuid);
     if (!characteristic) {
-      throw undefined;
+      this.warn("Could not get Characteristic for update", uuid);
+      return;
     }
     if (isValidValue(value)) {
       characteristic.updateValue(value);
@@ -354,15 +411,17 @@ export class LightService {
 
   protected async sendAnimatedCommand(method: string, parameters: string | number | boolean | Array<number>) {
     const messageParameters = Array.isArray(parameters) ? parameters : [parameters];
-    if (this.platform.config?.animateChanges) {
-      const animationTime = this.platform.config?.animationTime ?? 500;
+    const configuredAnimation = Number(this.platform.config?.animateChanges ?? this.platform.config?.animationTime ?? 0);
+    const animationTime = Number.isFinite(configuredAnimation) ? Math.max(0, configuredAnimation) : 0;
+    if (animationTime > 0) {
+      const debounceMs = 100;
       if (this.debounceTimers[method]) {
         clearTimeout(this.debounceTimers[method]);
       }
       this.debounceTimers[method] = setTimeout(async () => {
         await this.sendCommandPromiseWithErrorHandling(method, [...messageParameters, "smooth", animationTime]);
         delete this.debounceTimers[method];
-      }, animationTime);
+      }, debounceMs);
       return;
     } else {
       return this.sendCommandPromiseWithErrorHandling(method, [...messageParameters, "sudden", 0]);
@@ -390,7 +449,7 @@ export class LightService {
   protected async setHSV(prefix = "") {
     const hue = this.lastHue;
     const sat = this.lastSat;
-    if (hue && sat) {
+    if (hue !== undefined && sat !== undefined) {
       await this.ensurePowerMode(POWERMODE_HSV, prefix);
       const hsv = [hue, sat];
       delete this.lastHue;

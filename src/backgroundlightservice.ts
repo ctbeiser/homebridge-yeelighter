@@ -10,8 +10,8 @@ import {
 } from "./lightservice";
 
 export class BackgroundLightService extends LightService implements ConcreteLightService {
-  lastHue: any;
-  lastSat: any;
+  lastHue?: number;
+  lastSat?: number;
   constructor(parameters: LightServiceParameters) {
     super(parameters, "background");
     this.service.displayName = "Background Light";
@@ -19,16 +19,19 @@ export class BackgroundLightService extends LightService implements ConcreteLigh
   }
 
   private async installHandlers() {
+    const allowCtForColor =
+      this.platform.config.ctforcolor !== false && this.platform.config.ctforcolor !== "false";
     this.handleCharacteristic(
       this.platform.Characteristic.On,
       async () => this.getAttribute("bg_power"),
       async (value) => {
+        this.cancelAllDebounces();
         if (this.platform.config.faultyYeelightBackgroundToggling && value) {
           // We have to set lastSat & lastHue as it is used by setHSV command
-          if (!this.lastSat) {
+          if (this.lastSat === undefined) {
             this.lastSat = await this.getAttribute("bg_sat");
           }
-          if (!this.lastHue) {
+          if (this.lastHue === undefined) {
             this.lastHue = await this.getAttribute("bg_hue");
           }
           // Then to workaround issue with turning the light ON, we send set_scene command with built-in scene id 9_055_202
@@ -43,6 +46,7 @@ export class BackgroundLightService extends LightService implements ConcreteLigh
             POWERMODE_HSV
           ]);
         }
+        this.setAttributes({ bg_power: value });
       }
     );
     this.handleCharacteristic(
@@ -63,7 +67,7 @@ export class BackgroundLightService extends LightService implements ConcreteLigh
         this.saveDefaultIfNeeded();
       }
     );
-    if (this.platform.config.ctforcolor === undefined || this.platform.config.ctforcolor) {
+    if (allowCtForColor) {
       const characteristic = this.handleCharacteristic(
         this.platform.Characteristic.ColorTemperature,
         async () => {
@@ -103,7 +107,7 @@ export class BackgroundLightService extends LightService implements ConcreteLigh
   }
 
   public onAttributesUpdated = (newAttributes: Attributes) => {
-    this.debug(`backlight updated ${JSON.stringify(newAttributes)}`);
+    this.debug("backlight updated", newAttributes);
     this.powerMode = powerModeFromColorModeAndActiveMode(newAttributes.bg_lmode, 0);
 
     this.updateCharacteristic(this.platform.Characteristic.Saturation, newAttributes.bg_sat);

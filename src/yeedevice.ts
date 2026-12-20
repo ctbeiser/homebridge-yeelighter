@@ -62,6 +62,9 @@ export class Device extends EventEmitter {
   retryTimer?: NodeJS.Timeout;
   socket?: net.Socket;
   rest = "";
+  private lastSocketError?: NodeJS.ErrnoException;
+  private static readonly RETRY_DELAY_MS = 5000;
+
   constructor(info: DeviceInfo) {
     super();
     this.info = info;
@@ -71,105 +74,103 @@ export class Device extends EventEmitter {
   }
 
   reconnect() {
-    try {
-      this.forceDisconnect = false;
-      if (this.socket && this.socket.errored) {
-        this.socket.destroy();
-        this.socket = undefined;
-      }
-      if (!this.socket || this.socket.destroyed || this.socket.closed || this.socket.errored) {
-        this.socket = new net.Socket({ allowHalfOpen: false });
-        this.bindSocket();
-        this.socket.connect({ host: this.info.host, port: this.info.port }, () => {
-          this.didConnect();
-          this.emit("connected");
-        });
-      }
-    } catch (error: any) {
-      this.socketClosed(error);
-    }
+    this.connect();
   }
 
   connect() {
     try {
       this.forceDisconnect = false;
-      this.socket = new net.Socket({ allowHalfOpen: false });
-      this.bindSocket();
-      this.socket.connect({ host: this.info.host, port: this.info.port }, () => {
+      this.clearRetryTimer();
+
+      if (this.socket && !this.socket.destroyed && this.socket.readyState !== "closed") {
+        return;
+      }
+
+      if (this.socket && !this.socket.destroyed) {
+        this.socket.removeAllListeners();
+        this.socket.destroy();
+      }
+      const socket = new net.Socket({ allowHalfOpen: false });
+      this.socket = socket;
+      this.bindSocket(socket);
+      socket.connect({ host: this.info.host, port: this.info.port }, () => {
+        if (this.socket !== socket) {
+          return;
+        }
         this.didConnect();
         this.emit("connected");
       });
     } catch (error: any) {
-      this.socketClosed(error);
+      this.socketClosed(error, this.socket);
     }
   }
 
   disconnect(forceDisconnect = true) {
+    this.clearRetryTimer();
     this.forceDisconnect = forceDisconnect;
+    const wasActive = this.connected || !!this.socket;
     this.connected = false;
+    this.socket?.removeAllListeners();
     this.socket?.destroy();
     delete this.socket;
-    this.emit("disconnected");
-    if (this.forceDisconnect && this.retryTimer) {
-      clearTimeout(this.retryTimer);
-      delete this.retryTimer;
+    if (wasActive) {
+      this.emit("disconnected");
     }
   }
 
-  bindSocket() {
-    this.socket?.on("data", (data) => {
+  bindSocket(socket: net.Socket) {
+    socket.on("data", (data) => {
       this.didReceiveResponse(data);
     });
 
-    this.socket?.on("error", (error) => {
+    socket.on("error", (error: NodeJS.ErrnoException) => {
+      if (this.socket !== socket) {
+        return;
+      }
+      this.lastSocketError = error;
       this.emit("socketError", error);
-      this.socketClosed(error);
+      this.emit("deviceError", error);
     });
 
-    this.socket?.on("end", () => {
+    socket.on("end", () => {
+      if (this.socket !== socket) {
+        return;
+      }
       this.emit("socketEnd");
-      this.socketClosed();
     });
 
-    // Some devices/routers will close idle TCP sessions cleanly. Treat this the
-    // same as an "end" and trigger the reconnect logic.
-    this.socket?.on("close", () => {
+    socket.on("close", () => {
+      if (this.socket !== socket) {
+        return;
+      }
       this.emit("socketClose");
-      this.socketClosed();
+      const error = this.lastSocketError;
+      this.lastSocketError = undefined;
+      this.socketClosed(error, socket);
     });
   }
 
-  socketClosed(error?: Error) {
+  socketClosed(error?: Error, socket?: net.Socket) {
     if (this.forceDisconnect) {
+      return;
+    }
+    if (socket && this.socket !== socket) {
       return;
     }
 
     if (error) {
-      if (error.message.includes("EHOSTUNREACH")) {
-        // unreachable, no need to retry
-        this.disconnect(true);
-      } else {
-        console.log(`Socket Closed with error "${error.name}, retrying to connect in 5s"`, error.message);
-        this.disconnect(false);
-        if (this.retryTimer) {
-          clearTimeout(this.retryTimer);
-          delete this.retryTimer;
-        }
-        this.retryTimer = setTimeout(this.connect.bind(this), 5000);
-      }
-    } else {
-      // Clean close / end without an error: still retry, otherwise we can get
-      // stuck "disconnected" until Homebridge or the bulb is restarted.
-      this.disconnect(false);
-      if (this.retryTimer) {
-        clearTimeout(this.retryTimer);
-        delete this.retryTimer;
-      }
-      this.retryTimer = setTimeout(this.connect.bind(this), 5000);
+      console.log(
+        `Socket closed with error "${error.name}", retrying to connect in ${Device.RETRY_DELAY_MS / 1000}s`,
+        error.message
+      );
     }
+    this.disconnect(false);
+    this.scheduleReconnect();
   }
 
   didConnect() {
+    this.clearRetryTimer();
+    this.lastSocketError = undefined;
     this.connected = true;
   }
 
@@ -200,12 +201,29 @@ export class Device extends EventEmitter {
       try {
         this.socket.write(cmd + "\r\n");
       } catch (error: any) {
-        this.socketClosed(error);
+        this.socketClosed(error, this.socket);
       }
     }
   }
 
   updateDevice(device) {
     this.info = device;
+  }
+
+  private clearRetryTimer() {
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      delete this.retryTimer;
+    }
+  }
+
+  private scheduleReconnect() {
+    if (this.forceDisconnect) {
+      return;
+    }
+    this.clearRetryTimer();
+    this.retryTimer = setTimeout(() => {
+      this.connect();
+    }, Device.RETRY_DELAY_MS);
   }
 }
